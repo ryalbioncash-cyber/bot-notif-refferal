@@ -1,126 +1,191 @@
-from datetime import datetime
 import json
 import os
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 import telebot
 
-# ================= KONFIGURASI =================
-BOT_TOKEN = "9180477328:AAFMbhnojqkzs-rH41HVm4VuvUp5zvjD67c"
-ADMIN_CHAT_ID = 8968833326
-LOG_CHANNEL_ID = 0  # Opsional: isi ID channel/grup (contoh: -1001234567890) jika mau masuk channel juga
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9066834075:AAG353wpbmVQ5hagXeTtwpKovKEgSJl1KvM")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8968833326"))
+TARGET_CHAT_ID = int(os.getenv("TARGET_CHAT_ID", "8968833326"))  # Bisa diganti ID channel (-100...)
+DELAY_SECONDS = 300  # 5 menit
+QUEUE_FILE = "pending_wd.json"
 
-DATA_FILE = "data_referral_ezzcuan.json"
-BONUS_REFERRAL = 5000
-
+WIB = timezone(timedelta(hours=7))
 bot = telebot.TeleBot(BOT_TOKEN)
+file_lock = threading.Lock()
 
 
-# ================= DATA & FORMAT =================
-def load_data():
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
+def now_wib_str():
+    return datetime.now(WIB).strftime("%d/%m/%Y | %H:%M WIB")
+
+
+def mask_phone(phone: str):
+    digits = "".join(ch for ch in str(phone) if ch.isdigit())
+    if len(digits) <= 6:
+        return digits
+    return f"{digits[:4]}****{digits[-4:]}"
+
+
+def format_rupiah(amount):
+    try:
+        val = int(float(amount))
+        return f"Rp {val:,}".replace(",", ".")
+    except (ValueError, TypeError):
+        return f"Rp {amount}"
+
+
+def load_queue():
+    if not os.path.exists(QUEUE_FILE):
+        return []
+    try:
+        with open(QUEUE_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
-    return {}
+    except (json.JSONDecodeError, OSError):
+        return []
 
 
-def save_data(data):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+def save_queue(items):
+    with open(QUEUE_FILE, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=2)
 
 
-def format_rp(nominal):
-    return "Rp " + f"{int(nominal):,}".replace(",", ".")
-
-
-def format_nama_user(user_id, username="", nama=""):
-    if nama:
-        return nama
-    if username:
-        return f"@{username}"
-    return f"User {user_id}"
-
-
-def get_bot_username():
-    try:
-        return bot.get_me().username or "bot"
-    except Exception:
-        return "bot"
-
-
-def kirim_notif(target_id, teks):
-    if not target_id:
-        return
-    try:
-        bot.send_message(target_id, teks, parse_mode="HTML")
-    except Exception as e:
-        print(f"Gagal kirim notif ke {target_id}: {e}")
-
-
-# ================= HANDLER /START =================
-@bot.message_handler(commands=["start"])
-def on_start(message):
-    user_id = message.from_user.id
-    uid = str(user_id)
-    username = message.from_user.username or ""
-    nama = message.from_user.first_name or ""
-
-    data = load_data()
-    is_new_user = uid not in data
-
-    if is_new_user:
-        data[uid] = {
-            "id": user_id,
-            "username": username,
-            "nama": nama,
-            "total_referral": 0,
-            "total_bonus": 0,
-            "referred_by": None,
-            "terdaftar_pada": datetime.now().strftime("%d/%m/%Y %H:%M"),
-        }
-        save_data(data)
-    else:
-        if username:
-            data[uid]["username"] = username
-        if nama:
-            data[uid]["nama"] = nama
-        save_data(data)
-
-    parts = (message.text or "").split(maxsplit=1)
-    payload = parts[1].strip() if len(parts) == 2 else ""
-
-    if is_new_user and payload.isdigit():
-        ref_id = int(payload)
-        ref_uid = str(ref_id)
-        if ref_id != user_id and ref_uid in data:
-            ref_data = data[ref_uid]
-            ref_data["total_referral"] = ref_data.get("total_referral", 0) + 1
-            ref_data["total_bonus"] = ref_data.get("total_bonus", 0) + BONUS_REFERRAL
-            data[uid]["referred_by"] = ref_id
-            save_data(data)
-
-            nama_baru = format_nama_user(user_id, username, nama)
-            teks_notif = (
-                "🎉 <b>REFERRAL BARU MASUK!</b>\n\n"
-                f"👤 <b>User Baru:</b> {nama_baru} (<code>{user_id}</code>)\n"
-                f"👥 <b>Diundang Oleh:</b> <code>{ref_id}</code>\n"
-                f"💰 <b>Bonus Diberikan:</b> {format_rp(BONUS_REFERRAL)}"
-            )
-
-            kirim_notif(ADMIN_CHAT_ID, teks_notif)
-            if LOG_CHANNEL_ID:
-                kirim_notif(LOG_CHANNEL_ID, teks_notif)
-
-    username_bot = get_bot_username()
-    link_ref = f"https://t.me/{username_bot}?start={user_id}"
-
-    bot.send_message(
-        message.chat.id,
-        "👋 <b>EZZ CUAN — NOTIF REFERRAL</b>\n\n"
-        f"🔗 <b>Link Referral Kamu:</b>\n{link_ref}\n\n"
-        f"👥 <b>Total Referral:</b> {data[uid].get('total_referral', 0)} orang",
-        parse_mode="HTML",
+# --- FITUR 1: NOTIF REFERRAL ---
+def build_referral_message(new_user_name, new_user_id, referrer_id, bonus_amount):
+    return (
+        "🎉 REFERRAL BARU MASUK!\n\n"
+        f"👤 User Baru: {new_user_name} ({new_user_id})\n"
+        f"👥 Diundang Oleh: {referrer_id}\n"
+        f"💰 Bonus Diberikan: {format_rupiah(bonus_amount)}"
     )
 
 
+def send_referral_notif(new_user_name, new_user_id, referrer_id, bonus_amount, chat_id=None):
+    dest_id = int(chat_id) if chat_id is not None else TARGET_CHAT_ID
+    bot.send_message(dest_id, build_referral_message(new_user_name, new_user_id, referrer_id, bonus_amount))
+
+
+# --- FITUR 2: NOTIF WITHDRAW (PENDING -> 5 MENIT -> SUCCESSFUL) ---
+def build_wd_message(data: dict, status_mode: str):
+    wd_id = data.get("wd_id", "#0000")
+    user_id = data.get("user_id", "-")
+    amount_str = format_rupiah(data.get("amount", 0))
+    method = str(data.get("method", "DANA")).upper()
+    masked_no = mask_phone(data.get("number", ""))
+    date_str = data.get("date_str") or now_wib_str()
+
+    if status_mode == "pending":
+        header = "NEW WITHDRAWAL PENDING"
+        extra = "\n⏳ Status: MENUNGGU PROSES ADMIN"
+    else:
+        header = "NEW WITHDRAWAL SUCCESSFUL"
+        extra = ""
+
+    return (
+        "INFO NOTIF WD\n"
+        f"{header}\n"
+        f"🆔 ID : {wd_id}\n"
+        f"👤 User: {user_id}\n"
+        f"💰 Amt : {amount_str}\n"
+        f"💳 Met : {method}\n"
+        f"📱 No : {masked_no}\n"
+        f"📅 Date: {date_str}{extra}"
+    )
+
+
+def register_wd_pending(wd_id, user_id, amount, method, number, chat_id=None):
+    dest_id = int(chat_id) if chat_id is not None else TARGET_CHAT_ID
+    record = {
+        "wd_id": str(wd_id),
+        "user_id": str(user_id),
+        "amount": amount,
+        "method": method,
+        "number": str(number),
+        "date_str": now_wib_str(),
+        "chat_id": dest_id,
+        "complete_at": time.time() + DELAY_SECONDS,
+    }
+
+    bot.send_message(dest_id, build_wd_message(record, "pending"))
+
+    with file_lock:
+        items = load_queue()
+        items.append(record)
+        save_queue(items)
+
+
+def wd_worker_loop():
+    while True:
+        try:
+            now_ts = time.time()
+            due_items = []
+            remaining_items = []
+
+            with file_lock:
+                items = load_queue()
+                for item in items:
+                    if now_ts >= float(item.get("complete_at", 0)):
+                        due_items.append(item)
+                    else:
+                        remaining_items.append(item)
+                if due_items:
+                    save_queue(remaining_items)
+
+            for item in due_items:
+                dest_id = int(item.get("chat_id", TARGET_CHAT_ID))
+                bot.send_message(dest_id, build_wd_message(item, "success"))
+
+        except Exception as e:
+            print(f"[WD Worker Error] {e}")
+
+        time.sleep(10)
+
+
+# --- COMMAND ADMIN UNTUK TES ---
+@bot.message_handler(commands=["start"])
+def handle_start(message):
+    if message.from_user and message.from_user.id == ADMIN_ID:
+        bot.reply_to(
+            message,
+            "Bot Notif Gabungan (Referral + WD) aktif.\n\n"
+            "Tes Referral:\n"
+            "/testreff ca 8858808270 8968833326 5000\n\n"
+            "Tes WD:\n"
+            "/testwd #9621 8776876228 50000 DANA 081355555816",
+        )
+
+
+@bot.message_handler(commands=["testreff"])
+def handle_test_reff(message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    parts = message.text.split()
+    if len(parts) < 5:
+        bot.reply_to(message, "Format:\n/testreff ca 8858808270 8968833326 5000")
+        return
+    _, new_user_name, new_user_id, referrer_id, bonus_amount = parts[:5]
+    send_referral_notif(new_user_name, new_user_id, referrer_id, bonus_amount, chat_id=message.chat.id)
+
+
+@bot.message_handler(commands=["testwd"])
+def handle_test_wd(message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    parts = message.text.split()
+    if len(parts) < 6:
+        bot.reply_to(message, "Format:\n/testwd #9621 8776876228 50000 DANA 081355555816")
+        return
+    _, wd_id, user_id, amount, method, number = parts[:6]
+    register_wd_pending(wd_id, user_id, amount, method, number, chat_id=message.chat.id)
+    bot.reply_to(message, f"Notif PENDING {wd_id} dikirim. Status SUCCESSFUL terkirim dalam 5 menit.")
+
+
 if __name__ == "__main__":
-    print("Bot notifikasi referral EZZ CUAN berjalan...")
-    bot.infinity_polling(skip_pending=True)
+    t = threading.Thread(target=wd_worker_loop, daemon=True)
+    t.start()
+    while True:
+        try:
+            bot.infinity_polling(timeout=20, long_polling_timeout=15)
+        except Exception as e:
+            print(f"[Polling Error] {e}")
+            time.sleep(5)
